@@ -44,7 +44,7 @@ do
 done
 
 start_of_month=`date "+%Y%m01"`
-full_dump_url="https://www.hathitrust.org/sites/www.hathitrust.org/files/hathifiles/hathi_full_${start_of_month}.txt.gz"
+full_dump_url="https://www.hathitrust.org/files/hathifiles/hathi_full_${start_of_month}.txt.gz"
 full_dump_file="$DATADIR/hathi_full_${start_of_month}.txt.gz"
 
 ant -f $SCRIPTDIR/hathifetch_java/build.xml 2>&1 | vlog
@@ -62,7 +62,10 @@ if [[ ! -e $full_dump_file ]] ; then
 
     # check whether the update file pointed at by $updateurl get be retrieved
     Verbose "Checking whether the Full listing of all records in HathiTrust can be retrieved"
-    cangetfile=`curl -I -s --write-out %{http_code} $full_dump_url | egrep "200 OK"`
+    cangetfile=
+    if [[ `curl -L -I -s -o /dev/null --write-out %{http_code} $full_dump_url` == "200" ]] ; then
+        cangetfile=yes
+    fi
 
     if [ "$cangetfile" == "" ] 
     then
