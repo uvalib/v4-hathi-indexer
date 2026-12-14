@@ -13,9 +13,10 @@
 #                             the locks/ prefix triggers no ingest notifications)
 #    HATHI_LOCK_STALE_HOURS   age after which a lock is considered abandoned (default 36)
 #    HATHI_S3_LOCK_HELD       set by the process holding the lock, so scripts it runs don't try again
+#    (HATHI_S3_LOCK=none turns the S3 lock off.)
 #
-# Needs the AWS CLI (version 2.22 or later for --if-none-match) with s3:PutObject, s3:GetObject and
-# s3:DeleteObject on the lock object.
+# Needs an AWS CLI that supports put-object --if-none-match (version 2.22 or later, or a version 1
+# release from late 2024 on) with s3:PutObject, s3:GetObject and s3:DeleteObject on the lock object.
 #
 # Uses Echo and Verbose from outputfuncs.bash.
 
@@ -62,14 +63,30 @@ function s3lock_try ()
     return 2
 }
 
+# does this AWS CLI support conditional writes (put-object --if-none-match)?
+function s3lock_supported ()
+{
+    aws s3api put-object help 2> /dev/null | egrep -q -i 'if-none-match'
+}
+
 # take the lock for this process and release it on exit
-# returns 0 if taken (or already held by a parent process), 1 if held elsewhere, 2 on error
+# returns 0 if taken (or already held by a parent process), 1 if held elsewhere, 2 on error,
+# 3 if the S3 lock can't be used here (turned off, or the AWS CLI is too old)
 function s3lock_acquire ()
 {
     local script=$1
     if [[ "$HATHI_S3_LOCK_HELD" == "1" ]] ; then
         Verbose "S3 lock already held by the calling process"
         return 0
+    fi
+    if [[ "$HATHI_S3_LOCK" == "none" ]] ; then
+        Echo "Warning: the shared S3 lock is turned off (HATHI_S3_LOCK=none)"
+        return 3
+    fi
+    if ! s3lock_supported ; then
+        Echo "Warning: this AWS CLI (`aws --version 2>&1 | head -1`) doesn't support put-object --if-none-match;"
+        Echo "         the shared S3 lock needs AWS CLI 2.22+ (or a version 1 release from late 2024 on)"
+        return 3
     fi
 
     s3lock_try "$script"

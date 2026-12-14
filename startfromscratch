@@ -76,10 +76,17 @@ Verbose "Holding lock $LOCKFILE; scheduled updates on this host will wait until 
 #
 . $SCRIPTDIR/s3lock.bash
 s3lock_acquire startfromscratch
-if [[ $? != 0 ]] ; then
-    Echo "Error: unable to take the shared S3 lock, not starting"
-    exit 1
-fi
+case $? in
+    0) ;;
+    3) if [[ "$HATHI_S3_LOCK" != "none" ]] ; then
+           Echo "Error: not starting without the shared S3 lock, which would let the scheduled update on another"
+           Echo "       host change its cache while this runs. Upgrade the AWS CLI, or if the scheduled job is"
+           Echo "       paused (or runs on this host) set HATHI_S3_LOCK=none to go ahead without it"
+           exit 1
+       fi ;;
+    *) Echo "Error: unable to take the shared S3 lock, not starting"
+       exit 1 ;;
+esac
 
 # available bytes on the filesystem holding the data directory
 function free_bytes ()
