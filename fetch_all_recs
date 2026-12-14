@@ -1,49 +1,62 @@
 #!/bin/bash
 ## This file is a script that will fetch ALL of the publically accessible bibliographic records from
-## the HathiTrust.  To start you need to fetch a list of all of the Hathi items using a URL like:  
-##  
-##   http://www.hathitrust.org/sites/www.hathitrust.org/files/hathifiles/hathi_full_20111001.txt.gz
-## 
-## Then process that list to extract all of the Hathi recordnumbers for the publically accessible 
+## the HathiTrust.  To start you need a list of all of the Hathi items, from the newest monthly full file
+## listed in https://www.hathitrust.org/files/hathifiles/hathi_file_list.json, for example:
+##
+##   https://www.hathitrust.org/files/hathifiles/hathi_full_20261201.txt.gz
+##
+## Then process that list to extract all of the Hathi recordnumbers for the publically accessible
 ## items and sort them in ascending order, using the following commands:
-##  
-##    gunzip hathi_full_20111001.txt.gz 
-##    cat hathi_full_20111001.txt | cut -f 2,4 | egrep '^allow' | cut -f 2 | sort | uniq > hathi_full_20111001_recordnumber.txt
-##  
+##
+##    zcat hathi_full_20261201.txt.gz | cut -f 2,4 | egrep '^allow' | cut -f 2 | sort | uniq > hathi_full_20261201_recordnumber.txt
+##
 ## Note:  The sort and uniq commands are important so that the resulting full-dump of records are in order
 ##        which is needed so that new or updated records can be merged into the full-dump.
-##  
-## Once you have the large file of records numbers you can run this command to actually fetch the 
+##
+## (startfromscratch does all of this for you.)
+##
+## Once you have the large file of records numbers you can run this command to actually fetch the
 ## bibliographic records that correspond to those recordnumbers, with this script:
-##   
+##
 ##    mkdir full_dump
-##    fetch_all_recs hathi_full_20111001_recordnumber.txt ./full_dump 
-##    
+##    fetch_all_recs hathi_full_20261201_recordnumber.txt ./full_dump
+##
 ## This script will then retrieve the bibliographic records and write them in chunks of about 50000 records
-## named hathi_DDD.mrc to the specified directory.  
-## 
-## If for some reason the script terminates before it finishes you can specify a starting point for the 
+## named hathi_DDD.mrc to the specified directory.
+##
+## If for some reason the script terminates before it finishes you can specify a starting point for the
 ## fetching process.  If the fetch was stopped during chunk 008, when you restart it you can do:
-##  
-##    fetch_all_recs hathi_full_20111001_recordnumber.txt ./full_dump 008
-##  
+##
+##    fetch_all_recs hathi_full_20261201_recordnumber.txt ./full_dump 008
+##
 ## chunks 000 to 007 will be skipped, and chunk 008 will be replaced with a new, full chunk, and the process
 ## will continue on from there.
-##  
+##
+## Each chunk is checked after it is fetched.  The fetcher silently drops records when a request fails
+## (for example when HathiTrust throttles requests), so any record numbers missing from a chunk are fetched
+## again on their own.  If any of them come back, records were lost to an error rather than being genuinely
+## unavailable, and the whole chunk is fetched again (up to 3 tries) so it stays in sorted order.
+## Record numbers that are still missing are listed in missing_ids.txt in the output directory. The script
+## also stops with an error if a chunk comes out unsorted.
+##
 ## Internally the  fetch_all_recs  script uses the SolrMarc script  hathifetch  which invokes the HathiPlunderer
-## class.  That class will make http GET requests for the bibrecords 20 at a time. The response is a JSON encoded 
+## class.  That class will make http GET requests for the bibrecords 20 at a time. The response is a JSON encoded
 ## text file which contains as one of the fields, a MarcXML encoded marc record.  The MarcXML records are extracted,
 ## are processed to fix Linked fields (880 fields) and then they are written out as UTF-8 encoded binary Marc records
-## Note:  This process can create illegally large binary Marc records. These illegal records can be handled by 
+## Note:  This process can create illegally large binary Marc records. These illegal records can be handled by
 ## the SolrMarc suite of tools, but if you use other MARC processing tools on these files, they might fail.
-##  
+##
 
 SCRIPTDIR=$( (cd -P $(dirname ${BASH_SOURCE[0]:-$(/bin/pwd)/dummy}) && /bin/pwd) )
 corename=hathi
-DATADIR=$COREDIR/data
 
 # load the shared bash functions log, vlog and Verbose
 . $SCRIPTDIR/outputfuncs.bash $SCRIPTDIR
+
+set -o pipefail
+
+E_BADARGS=65
+MAX_TRIES=3
 
 verbose=
 while getopts :v opt
@@ -53,7 +66,7 @@ while getopts :v opt
       esac
 done
 shift $((OPTIND-1))
- 
+
 if [ $# -eq 0 ]
   then
     echo ""
@@ -67,24 +80,24 @@ if [[ "$1" == "--help" ]]
 then
     echo ""
     echo ""
-    cat $0 | egrep '^##' | sed -e 's/^##/    /' 
+    cat $0 | egrep '^##' | sed -e 's/^##/    /'
     echo ""
     echo ""
-    exit -1 
+    exit 1
 fi
 
 hathidatafile=$1
 
 output_directory=$2
-if [[ "$output_directory" == "" ]] 
+if [[ "$output_directory" == "" ]]
 then
-    output_directory = "./"
+    output_directory="."
 fi
 
 if [[ ! -d "$output_directory" ]]
 then
     Echo "ERROR: output directory:  $output_directory  doesn't exist,  exiting..."
-    exit -1
+    exit 1
 fi
 
 let startchunk=`echo $3 | sed -e 's/^0*//'`+0
@@ -99,6 +112,15 @@ let startoffset=$startchunk*$chunksize
 
 let filesize=`cat $hathidatafile | wc -l`
 
+# working files go outside the output directory, so a failed run can't leave stray .mrc files
+# in the record cache (upload_all_records sends every .mrc file it finds there)
+workdir=`mktemp -d "${HATHI_WORKDIR:-/tmp}/fetch_all_recs.XXXXXX"`
+trap 'rm -rf $workdir' EXIT
+missingfile=$output_directory/missing_ids.txt
+if (( $startchunk == 0 )) ; then
+    rm -f $missingfile
+fi
+
 let start=0
 let fnum=1000
 flab=`echo $fnum | tail -c4`
@@ -112,15 +134,71 @@ done
 
 while [ $start -lt $filesize ]
 do
-   Verbose "fetching chunk: $flab at offset: $start  writing to $output_directory/hathi_$flab.mrc"
-   $SCRIPTDIR/hathifetch -s $start -n $chunksize $hathidatafile | $SCRIPTDIR/filterrecords "974r/^(pd|pdus|world|cc.*)" -oversize > $output_directory/hathi_$flab.mrc
+   chunkfile=$output_directory/hathi_$flab.mrc
+   requested=$workdir/requested.txt
+   got=$workdir/got.txt
+   missing=$workdir/missing.txt
+   sed -n "$((start + 1)),$((start + chunksize))p" $hathidatafile > $requested
+
+   try=1
+   while true
+   do
+       Verbose "fetching chunk: $flab at offset: $start (try $try) writing to $chunkfile"
+       $SCRIPTDIR/hathifetch -s $start -n $chunksize $hathidatafile > $workdir/raw.mrc
+       returnval=$?
+       if [ "$returnval" != "0" ]
+       then
+            Echo "Error: hathifetch command returned result = $returnval for chunk $flab"
+            exit $returnval
+       fi
+
+       cat $workdir/raw.mrc | $SCRIPTDIR/getrecord -id | sort -u > $got
+       comm -23 $requested $got > $missing
+       nmissing=`wc -l < $missing | awk '{print $1}'`
+       if [[ "$nmissing" == "0" ]] ; then
+           break
+       fi
+
+       # Are the missing records really unavailable, or were they lost to a failed request?
+       cat $missing | $SCRIPTDIR/hathifetch > $workdir/probe.mrc
+       nrecovered=`cat $workdir/probe.mrc | $SCRIPTDIR/getrecord -id | wc -l | awk '{print $1}'`
+       if [[ "$nrecovered" == "0" ]] ; then
+           Verbose "chunk $flab: $nmissing record numbers returned no record, they appear to be unavailable"
+           break
+       fi
+       if (( try >= MAX_TRIES )) ; then
+           Echo "Error: chunk $flab is still missing records that can be fetched on their own after $MAX_TRIES tries ($nrecovered of $nmissing); HathiTrust may be throttling requests"
+           exit 2
+       fi
+       Echo "Warning: chunk $flab lost $nrecovered records to failed requests, fetching the chunk again"
+       let try+=1
+       sleep $((try * ${HATHI_RETRY_WAIT:-30}))
+   done
+
+   if [[ "$nmissing" != "0" ]] ; then
+       cat $missing >> $missingfile
+   fi
+
+   # the record cache must stay in record number order for merge_updates
+   if ! cat $workdir/raw.mrc | $SCRIPTDIR/getrecord -id | sort -c 2> /dev/null ; then
+       Echo "Error: chunk $flab is not in record number order; merge_updates needs sorted chunks"
+       exit 2
+   fi
+
+   cat $workdir/raw.mrc | $SCRIPTDIR/filterrecords "974r/^(pd|pdus|world|cc.*)" -oversize > $chunkfile
    returnval=$?
-   if [ "$returnval" != "0" ] 
-   then 
-        Echo "Error: hathifetch command returned result = $returnval"
+   if [ "$returnval" != "0" ]
+   then
+        Echo "Error: filterrecords command returned result = $returnval for chunk $flab"
         exit $returnval
    fi
-   let start+=$chunksize 
-   let fnum+=1 
+
+   let start+=$chunksize
+   let fnum+=1
    flab=`echo $fnum | tail -c4`
 done
+
+if [[ -s $missingfile ]] ; then
+    Echo "Note: `wc -l < $missingfile | awk '{print $1}'` record numbers returned no record; they are listed in $missingfile"
+fi
+exit 0
