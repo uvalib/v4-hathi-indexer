@@ -1,0 +1,43 @@
+#!/bin/bash
+#
+# Show or remove the S3 lock shared by updateifnewer and startfromscratch (see s3lock.bash).
+#
+# Usage:  hathi_lock status       # show who holds the lock, if anyone
+#         hathi_lock unlock       # remove it, e.g. after a run was killed (check status first)
+
+SCRIPTDIR=$( (cd -P $(dirname ${BASH_SOURCE[0]:-$(/bin/pwd)/dummy}) && /bin/pwd) )
+corename=hathi
+
+# load the shared bash functions log, vlog and Verbose, and the S3 lock functions
+. $SCRIPTDIR/outputfuncs.bash $SCRIPTDIR
+. $SCRIPTDIR/s3lock.bash
+
+holder=`s3lock_read`
+
+case "$1" in
+    status)
+        if [[ "$holder" == "" ]] ; then
+            Echo "Not locked ($HATHI_S3_LOCK)"
+        else
+            Echo "Locked ($HATHI_S3_LOCK):"
+            echo "$holder" | egrep '^(host|pid|script|started_at)=' | sed -e 's/^/       /' | log
+        fi
+        ;;
+    unlock)
+        if [[ "$holder" == "" ]] ; then
+            Echo "Not locked ($HATHI_S3_LOCK)"
+        else
+            echo "$holder" | egrep '^(host|pid|script|started_at)=' | sed -e 's/^/       /' | log
+            if aws s3 rm "$HATHI_S3_LOCK" > /dev/null ; then
+                Echo "Removed the lock $HATHI_S3_LOCK"
+            else
+                Echo "Error: unable to remove $HATHI_S3_LOCK"
+                exit 1
+            fi
+        fi
+        ;;
+    *)
+        echo "Usage: `basename $0` status|unlock"
+        exit 65
+        ;;
+esac

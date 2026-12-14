@@ -39,7 +39,7 @@ function solrout ()
 function vlog ()
 {
     oldIFS=$IFS
-    IFS='\n'
+    IFS=$'\n'
     indent=
     if [ "$#" -gt "0" ] ; then indent=$1 ; fi
     while read data
@@ -61,7 +61,7 @@ function vlog ()
 function log ()
 {
     oldIFS=$IFS
-    IFS='\n'
+    IFS=$'\n'
     indent=
     if [ "$#" -gt "0" ] ; then indent=$1 ; fi
     while read data

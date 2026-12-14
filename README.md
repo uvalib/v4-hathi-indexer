@@ -17,7 +17,9 @@ If there is a locally maintained cache of all records (in the full_dump director
     startfromscratch -v          # asks before deleting an existing data directory; -f deletes it without asking
     startfromscratch -v -r 042   # resume an interrupted fetch at chunk 042
 
-- **Lock:** it holds `v4-hathi-indexer.lock` (next to the scripts, or `$HATHI_LOCKFILE`) for the whole run. A scheduled `updateifnewer` started by the cron job under `flock` on the same file waits until it finishes.
+- **Locks:** it holds two locks for the whole run.
+  - The cron job's local `flock` file, `v4-hathi-indexer.lock` (or `$HATHI_LOCKFILE`), so a scheduled run on the same host waits.
+  - A lock shared between hosts, kept in S3 (see below), so `updateifnewer` skips its runs on any host.
 - **Disk space:** it checks before the download, and again before the fetch. The fetch needs about twice the cache's size, because `merge_updates` keeps a copy in `full_dump_prev`. The estimate uses `$HATHI_BYTES_PER_RECORD` bytes per record (default 3000, against about 1,500 measured), so about 20 GB for 3.5M records.
 - **Duration:** the fetch takes roughly 12 hours, at about 80 records a second.
 - **Unavailable records:** record numbers that return no record are listed in `data/full_dump/missing_ids.txt`. Records lost to failed requests are fetched again.
@@ -30,3 +32,17 @@ When it finishes, do each environment in turn, staging first:
 Then run the same two commands with `-i production`, preferably overnight. Uploading the whole cache is a load comparable to the monthly Sirsi rebuild.
 
 `delete_withdrawn_records` refuses to upload more deletes than `$HATHI_MAX_DELETE_PCT` percent (default 5) of the index's HathiTrust records, unless given `-f`.
+
+## The shared S3 lock
+
+`updateifnewer` and `startfromscratch` take a lock kept in S3, so a rebuild on one host and the scheduled update on another never run at the same time. By default it's `s3://virgo4-ingest-production-inbound/locks/v4-hathi-indexer.lock`, which can be changed with `$HATHI_S3_LOCK`. The `locks/` prefix triggers no ingest.
+
+- **Taking it:** the lock is taken with a conditional write (`put-object --if-none-match '*'`), which only one host can win. It's released when the script exits.
+- **When it's held:** `updateifnewer` skips its run and exits with status 75, and the log says who holds the lock.
+- **Stale locks:** a lock older than `$HATHI_LOCK_STALE_HOURS` (default 36) is assumed to be left behind by a killed run. It's taken over with a warning.
+- **Requirements:** the AWS CLI 2.22 or later, with `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` on the lock object.
+
+To check or clear it by hand:
+
+    hathi_lock status
+    hathi_lock unlock

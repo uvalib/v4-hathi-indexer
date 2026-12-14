@@ -12,8 +12,9 @@
 #    -f   clear an existing data directory without stopping to ask
 #    -r   resume an interrupted fetch at the given chunk (e.g. -r 042), keeping the data already fetched
 #
-# While it runs it holds the same lock as the cron job (v4-hathi-indexer.lock next to this script,
-# or $HATHI_LOCKFILE), so a scheduled updateifnewer waits until this has finished.
+# While it runs it holds two locks: the cron job's local flock file (v4-hathi-indexer.lock next to
+# this script, or $HATHI_LOCKFILE), so a scheduled run on the same host waits; and the S3 lock shared
+# between hosts (see s3lock.bash), so a scheduled updateifnewer on any host skips its runs.
 
 SCRIPTDIR=$( (cd -P $(dirname ${BASH_SOURCE[0]:-$(/bin/pwd)/dummy}) && /bin/pwd) )
 corename=hathi
@@ -67,7 +68,18 @@ if ! flock -n 9 ; then
     Echo "Error: another run (probably the scheduled update) holds $LOCKFILE, try again later"
     exit 1
 fi
-Verbose "Holding lock $LOCKFILE; scheduled updates will wait until this finishes"
+Verbose "Holding lock $LOCKFILE; scheduled updates on this host will wait until this finishes"
+
+#
+# Also take the lock shared with other hosts, so the scheduled update skips its runs wherever it
+# is installed (see s3lock.bash). It is released when this script exits.
+#
+. $SCRIPTDIR/s3lock.bash
+s3lock_acquire startfromscratch
+if [[ $? != 0 ]] ; then
+    Echo "Error: unable to take the shared S3 lock, not starting"
+    exit 1
+fi
 
 # available bytes on the filesystem holding the data directory
 function free_bytes ()
