@@ -34,7 +34,9 @@ function s3lock_read ()
     aws s3 cp "$HATHI_S3_LOCK" - 2> /dev/null
 }
 
-# try once to create the lock object; returns 0 if taken, 1 if someone else holds it, 2 on any other error
+# try once to create the lock object; returns 0 if taken, 1 if someone else holds it, 2 on any other
+# error, 3 if this AWS CLI is too old for --if-none-match. (Trying is more reliable than asking
+# "aws ... help": in a minimal container the help pages can't be rendered and come back empty.)
 function s3lock_try ()
 {
     local body=`mktemp`
@@ -59,14 +61,13 @@ function s3lock_try ()
     if [[ "$message" =~ PreconditionFailed|412|ConditionalRequestConflict|409 ]] ; then
         return 1
     fi
+    if [[ "$message" =~ Unknown\ options.*if-none-match ]] ; then
+        Echo "Warning: this AWS CLI (`aws --version 2>&1 | head -1`) doesn't support put-object --if-none-match;"
+        Echo "         the shared S3 lock needs AWS CLI 2.22+ (or a version 1 release from late 2024 on)"
+        return 3
+    fi
     Echo "Error: unable to write the lock $HATHI_S3_LOCK: $message"
     return 2
-}
-
-# does this AWS CLI support conditional writes (put-object --if-none-match)?
-function s3lock_supported ()
-{
-    aws s3api put-object help 2> /dev/null | egrep -q -i 'if-none-match'
 }
 
 # take the lock for this process and release it on exit
@@ -81,11 +82,6 @@ function s3lock_acquire ()
     fi
     if [[ "$HATHI_S3_LOCK" == "none" ]] ; then
         Echo "Warning: the shared S3 lock is turned off (HATHI_S3_LOCK=none)"
-        return 3
-    fi
-    if ! s3lock_supported ; then
-        Echo "Warning: this AWS CLI (`aws --version 2>&1 | head -1`) doesn't support put-object --if-none-match;"
-        Echo "         the shared S3 lock needs AWS CLI 2.22+ (or a version 1 release from late 2024 on)"
         return 3
     fi
 
