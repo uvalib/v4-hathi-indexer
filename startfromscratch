@@ -1,4 +1,20 @@
 #!/bin/bash
+#
+# Build a complete local cache of all publicly accessible HathiTrust MARC records (data/full_dump),
+# starting from HathiTrust's most recent monthly full file, then merge in the daily updates
+# published since that full file, so the cache is current.
+#
+# It does NOT send anything to the S3 ingest buckets. When it finishes it prints the commands to
+# run next (delete_withdrawn_records, then upload_all_records) one environment at a time.
+#
+# Usage:  startfromscratch [-v] [-f] [-r start_chunk]
+#    -v   verbose
+#    -f   clear an existing data directory without stopping to ask
+#    -r   resume an interrupted fetch at the given chunk (e.g. -r 042), keeping the data already fetched
+#
+# While it runs it holds two locks: the cron job's local flock file (v4-hathi-indexer.lock next to
+# this script, or $HATHI_LOCKFILE), so a scheduled run on the same host waits; and the S3 lock shared
+# between hosts (see s3lock.bash), so a scheduled updateifnewer on any host skips its runs.
 
 SCRIPTDIR=$( (cd -P $(dirname ${BASH_SOURCE[0]:-$(/bin/pwd)/dummy}) && /bin/pwd) )
 corename=hathi
@@ -7,91 +23,207 @@ DATADIR=$SCRIPTDIR/data
 # load the shared bash functions log, vlog and Verbose
 . $SCRIPTDIR/outputfuncs.bash $SCRIPTDIR
 
+set -o pipefail
+
 verbose=
 force=
-test=
-while getopts :vt opt
+resume=
+while getopts :vfr: opt
  do
       case $opt in
           v) verbose=-v;;
-          t) test=-t;;
+          f) force=-f;;
+          r) resume=$OPTARG;;
       esac
 done
 shift $((OPTIND-1))
 
-Verbose "Creating the necessary data directories"
-mkdir -p $DATADIR
+# Bytes per record used to estimate the disk space needed. Measured at about 1,500 bytes per
+# record (December 2026); 3,000 leaves a margin.
+BYTES_PER_RECORD=${HATHI_BYTES_PER_RECORD:-3000}
+GB=1073741824
+
 DUMPDIR=$DATADIR/full_dump
 BACKUPDUMPDIR=$DATADIR/full_dump_prev
 UPDATEDIR=$DATADIR/update
 INPUTDIR=$DATADIR/incoming
 PROCESSEDDIR=$DATADIR/processed
 TOINDEXDIR=$DATADIR/toindex
-INPUTDIR=$DATADIR/incoming
 TMPDIR=$DATADIR/tmp
+RECNUMFILE=$DATADIR/hathi_full_recordnumber.txt
 
-mkdir -p $DUMPDIR
-mkdir -p $BACKUPDUMPDIR
-mkdir -p $UPDATEDIR
-mkdir -p $INPUTDIR
-mkdir -p $PROCESSEDDIR
-mkdir -p $INPUTDIR
-mkdir -p $TMPDIR
+# use the appropriate date command
+DATE_CMD=date
+which gdate > /dev/null 2> /dev/null
+if [ $? -eq 0 ]; then
+   DATE_CMD=gdate
+fi
+
+#
+# Take the same lock as the cron job, for the whole run
+#
+LOCKFILE=${HATHI_LOCKFILE:-$SCRIPTDIR/v4-hathi-indexer.lock}
+exec 9>>$LOCKFILE
+if ! flock -n 9 ; then
+    Echo "Error: another run (probably the scheduled update) holds $LOCKFILE, try again later"
+    exit 1
+fi
+Verbose "Holding lock $LOCKFILE; scheduled updates on this host will wait until this finishes"
+
+#
+# Also take the lock shared with other hosts, so the scheduled update skips its runs wherever it
+# is installed (see s3lock.bash). It is released when this script exits.
+#
+. $SCRIPTDIR/s3lock.bash
+s3lock_acquire startfromscratch
+if [[ $? != 0 ]] ; then
+    Echo "Error: unable to take the shared S3 lock, not starting"
+    exit 1
+fi
+
+# available bytes on the filesystem holding the data directory
+function free_bytes ()
+{
+    df -P -B1 "$DATADIR" | awk 'NR==2 {print $4}'
+}
+
+# stop if fewer than $1 bytes are free; $2 describes what the space is for
+function require_space ()
+{
+    local needed=$1
+    local what=$2
+    local free=`free_bytes`
+    Verbose "Disk space: need about $((needed / GB)) GB for $what, $((free / GB)) GB free on `df -P $DATADIR | awk 'NR==2 {print $6}'`"
+    if (( free < needed )) ; then
+        Echo "Error: not enough disk space for $what: need about $((needed / GB)) GB, only $((free / GB)) GB free in $DATADIR"
+        exit 3
+    fi
+}
+
+mkdir -p $DATADIR
+
+if [[ "$resume" == "" ]] ; then
+    #
+    # Start from a clean data directory. Old files in processed/ would make fetch_updates start
+    # from the date of the last update it saw, and old chunks in full_dump/ would be mixed in.
+    #
+    existing=`find $DUMPDIR $BACKUPDUMPDIR $UPDATEDIR $INPUTDIR $PROCESSEDDIR $TMPDIR $DATADIR/toindex* -type f 2> /dev/null | wc -l | awk '{print $1}'`
+    if [[ "$existing" != "0" ]] ; then
+        if [[ "$force" != "-f" ]] ; then
+            if [[ -t 0 ]] ; then
+                read -p "$DATADIR holds $existing files from an earlier run. Delete them and start from scratch? [y/N] " answer
+                if [[ "$answer" != "y" && "$answer" != "Y" ]] ; then
+                    Echo "Nothing changed, exiting"
+                    exit 1
+                fi
+            else
+                Echo "Error: $DATADIR holds $existing files from an earlier run; rerun with -f to delete them"
+                exit 1
+            fi
+        fi
+        Echo "Clearing the data from the earlier run"
+        rm -rf $DUMPDIR $BACKUPDUMPDIR $UPDATEDIR $INPUTDIR $PROCESSEDDIR $TMPDIR $DATADIR/toindex*
+        rm -f $DATADIR/hathi_full_*.txt.gz $RECNUMFILE $DATADIR/hathifiles.html $DATADIR/hathifiles_urls.txt $DATADIR/hathi_file_list.json
+    fi
+fi
+
+Verbose "Creating the necessary data directories"
+mkdir -p $DUMPDIR $BACKUPDUMPDIR $UPDATEDIR $INPUTDIR $PROCESSEDDIR $TMPDIR $TOINDEXDIR
 for line in `cat $SCRIPTDIR/cores_to_process`
-do 
-    solrname=`echo $line| sed -e 's/:[^:]*//'`
-    mkdir -p $DATADIR/toindex_$solrname
+do
+    solrname=`echo $line| cut -d '|' -f1`
+    mkdir -p ${TOINDEXDIR}_$solrname
 done
-
-start_of_month=`date "+%Y%m01"`
-full_dump_url="https://www.hathitrust.org/files/hathifiles/hathi_full_${start_of_month}.txt.gz"
-full_dump_file="$DATADIR/hathi_full_${start_of_month}.txt.gz"
 
 ant -f $SCRIPTDIR/hathifetch_java/build.xml 2>&1 | vlog
 errcode=$?
 
-E_NOT_FOUND=127
-
-if [[ $errcode != '0' && ! -e hathifetch_java/hathifetch.jar ]] ; then
+if [[ $errcode != '0' && ! -e $SCRIPTDIR/hathifetch_java/hathifetch.jar ]] ; then
     Echo "Error: unable to build or find the jar file for fetching records from HathiTrust"
-    exit E_NOT_FOUND
+    exit 127
 fi
 
-
-if [[ ! -e $full_dump_file ]] ; then
-
-    # check whether the update file pointed at by $updateurl get be retrieved
-    Verbose "Checking whether the Full listing of all records in HathiTrust can be retrieved"
-    cangetfile=
-    if [[ `curl -L -I -s -o /dev/null --write-out %{http_code} $full_dump_url` == "200" ]] ; then
-        cangetfile=yes
+if [[ "$resume" == "" ]] ; then
+    #
+    # Find HathiTrust's newest monthly full file in its machine-readable file list
+    #
+    Verbose "Finding the newest monthly full file in hathi_file_list.json"
+    curl -L -s -f "https://www.hathitrust.org/files/hathifiles/hathi_file_list.json" > $DATADIR/hathi_file_list.json
+    full_line=`tr '{' '\n' < $DATADIR/hathi_file_list.json | egrep '"filename":"hathi_full_[0-9]{8}\.txt\.gz"' |
+               sed -e 's/.*"filename":"\([^"]*\)".*"size":\([0-9]*\).*"url":"\([^"]*\)".*/\1 \2 \3/' | sort | tail -1`
+    if [[ "$full_line" == "" ]] ; then
+        Echo "Error: no monthly full file (hathi_full_YYYYMMDD.txt.gz) found in hathi_file_list.json"
+        exit 1
     fi
+    full_name=`echo $full_line | cut -d ' ' -f1`
+    full_size=`echo $full_line | cut -d ' ' -f2`
+    full_url=`echo $full_line | cut -d ' ' -f3`
+    Verbose "Newest full file is $full_name ($((full_size / 1048576)) MB)"
 
-    if [ "$cangetfile" == "" ] 
-    then
-        Echo "Error: Cannot get file $full_dump_url entire process is doomed.  Doomed, I say!"
+    # the full file, plus 2 GB for the record number list and working space
+    require_space $((full_size + 2 * GB)) "the full file download"
+
+    Verbose "Fetching $full_name"
+    curl -L -s -f "$full_url" -o $DATADIR/$full_name
+    if [[ $? != 0 ]] || ! gzip -t $DATADIR/$full_name ; then
+        Echo "Error: download of $full_url failed or is incomplete"
         exit 1
     fi
 
-    Verbose "Fetching Full listing of all records in HathiTrust (Note: Its about 600MB)"
-    curl -s "$full_dump_url"  -o $DATADIR/hathi_full_${start_of_month}.txt.gz
+    Verbose "Extracting the record numbers for all HathiTrust records that allow public access"
+    zcat $DATADIR/$full_name | cut -f 2,4 | egrep '^allow' | cut -f 2 | sort | uniq > $RECNUMFILE
+    if [[ $? != 0 || ! -s $RECNUMFILE ]] ; then
+        Echo "Error: unable to extract record numbers from $full_name"
+        exit 1
+    fi
+
+    #
+    # Make the daily updates start from the full file's date, not from the current date or from
+    # whatever was processed before: fetch_updates starts the day after the newest
+    # hathi_upd_YYYYMMDD.mrc in processed/, so leave an empty one for the day before the full file.
+    #
+    full_date=`echo $full_name | sed -e 's/hathi_full_\([0-9]*\).txt.gz/\1/'`
+    marker_date=`$DATE_CMD --date "$full_date - 1 day" "+%Y%m%d"`
+    touch $PROCESSEDDIR/hathi_upd_$marker_date.mrc
+    Verbose "Daily updates will be applied from $full_date onward"
+else
+    if [[ ! -s $RECNUMFILE ]] ; then
+        Echo "Error: cannot resume, $RECNUMFILE is missing; start again without -r"
+        exit 1
+    fi
+    Verbose "Resuming the fetch at chunk $resume"
 fi
 
-Verbose "Extracting the record numbers for all HathiTrust records that allow public access"
-zcat $DATADIR/hathi_full_${start_of_month}.txt.gz | cut -f 2,4 | egrep '^allow' | cut -f 2 | sort | uniq > $DATADIR/hathi_full_recordnumber.txt
+numrecs=`wc -l < $RECNUMFILE | awk '{print $1}'`
+Verbose "$numrecs records to fetch"
 
-Verbose "Now fetch all of the MARC record specified in the list of record numbers"
-$SCRIPTDIR/fetch_all_recs $verbose $DATADIR/hathi_full_recordnumber.txt $DUMPDIR
+# the dump itself, plus a second copy (merge_updates backs every chunk up to full_dump_prev),
+# plus 2 GB for update files and working space; on a resume, count what is already fetched
+already=`du -sb $DUMPDIR $BACKUPDUMPDIR 2> /dev/null | awk '{s += $1} END {print s+0}'`
+require_space $((numrecs * BYTES_PER_RECORD * 2 + 2 * GB - already)) "the record cache ($numrecs records)"
 
-Verbose "Now fetch all update files that can be fetched from the beginning of the month, to now"
-# NOTE the parameter -t below is intentional (rather than passing $test) to ensure the update steps only
-#      affect the full dump without uploading any records to the s3 buckets
+Verbose "Now fetch all of the MARC records specified in the list of record numbers"
+$SCRIPTDIR/fetch_all_recs $verbose $RECNUMFILE $DUMPDIR $resume
+errcode=$?
+if [[ $errcode != 0 ]] ; then
+    Echo "Error: fetching the records failed (status $errcode). Fix the cause, then rerun with -r <chunk> to resume"
+    exit $errcode
+fi
+
+fetched=`cat $DUMPDIR/hathi_*.mrc | $SCRIPTDIR/getrecord -id | wc -l | awk '{print $1}'`
+Echo "Fetched $fetched public-domain records for $numrecs record numbers marked allow"
+
+Verbose "Now fetch and merge the daily updates published since the full file"
+# NOTE the parameter -t below is intentional, so the update steps only change the local cache
+#      and upload nothing to the s3 buckets
 $SCRIPTDIR/updateifnewer $verbose -t
 
-Verbose "Done fetching initial records for Hathi Trust Core, Ready for index_all"
-if [[ "$test" != "-t" ]]; then
-    $SCRIPTDIR/upload_all_records $verbose
-fi
+# The merged update files that updateifnewer left for upload are already part of the full dump,
+# and the full dump will be uploaded instead, so don't let the next scheduled run send them.
+rm -f $TOINDEXDIR/* ${TOINDEXDIR}_*/*
 
-Verbose "Done initializing hathi data cache and core"
-
+Echo "Done building the HathiTrust record cache in $DUMPDIR. Nothing has been uploaded."
+Echo "Next steps, one environment at a time (staging first):"
+Echo "   $SCRIPTDIR/delete_withdrawn_records $verbose -i staging       # remove records no longer in HathiTrust"
+Echo "   $SCRIPTDIR/upload_all_records $verbose -i staging             # send the whole cache to the ingest bucket"
+Echo "then the same two with -i production, preferably overnight."

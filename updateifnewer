@@ -30,6 +30,22 @@ if [[ $aws == "1" ]] ; then
     fi
 fi
 
+# Take the lock shared with other hosts (see s3lock.bash), so this never runs while startfromscratch
+# is rebuilding the cache somewhere else. Without s3lock.bash (an older deployment) run unlocked.
+if [[ -e $SCRIPTDIR/s3lock.bash ]] ; then
+    . $SCRIPTDIR/s3lock.bash
+    s3lock_acquire updateifnewer
+    case $? in
+        0) ;;
+        1) Echo "Error: skipping this update because another run holds the lock (see hathi_lock status)"
+           exit 75 ;;
+        *) Echo "Error: skipping this update because the lock could not be checked"
+           exit 1 ;;
+    esac
+else
+    Echo "Warning: s3lock.bash not found, running without the shared S3 lock"
+fi
+
 ant -f $SCRIPTDIR/hathifetch_java/build.xml 2>&1 | vlog
 errcode=$?
 

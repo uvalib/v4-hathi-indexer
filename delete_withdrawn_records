@@ -1,0 +1,132 @@
+#!/bin/bash
+#
+# Remove HathiTrust records from a Virgo index when they are no longer in the local record cache
+# (data/full_dump) built by startfromscratch: records HathiTrust has withdrawn, or that are no
+# longer publicly accessible.
+#
+# It lists every HathiTrust record id in the index, subtracts the ids in the record cache, and
+# uploads the difference as a .ids file to the environment's doc-delete bucket (from cores_to_process).
+#
+# Usage:  delete_withdrawn_records [-v] [-t] [-f] -i staging|production
+#    -i   the index to clean up (one at a time)
+#    -t   test: write the list of ids to delete, but don't upload it
+#    -f   upload even if the list is larger than the safety limit
+#
+# Environment overrides:
+#    HATHI_SOLR_URL           Solr core to read ids from (default: the environment's replica)
+#    HATHI_MAX_DELETE_PCT     safety limit, percent of the index's HathiTrust records (default 5)
+
+SCRIPTDIR=$( (cd -P $(dirname ${BASH_SOURCE[0]:-$(/bin/pwd)/dummy}) && /bin/pwd) )
+corename=hathi
+DATADIR=$SCRIPTDIR/data
+DUMPDIR=$DATADIR/full_dump
+TMPDIR=$DATADIR/tmp
+
+# load the shared bash functions log, vlog and Verbose
+. $SCRIPTDIR/outputfuncs.bash $SCRIPTDIR
+
+set -o pipefail
+
+verbose=
+test=
+force=
+index=
+while getopts :vtfi: opt
+ do
+      case $opt in
+          v) verbose=-v;;
+          t) test=-t;;
+          f) force=-f;;
+          i) index=$OPTARG;;
+      esac
+done
+shift $((OPTIND-1))
+
+case "$index" in
+    staging)    default_solr=http://virgo4-solr-staging-replica-private.internal.lib.virginia.edu:8080/solr/test_core ;;
+    production) default_solr=http://virgo4-solr-production-replica-private.internal.lib.virginia.edu:8080/solr/test_core ;;
+    *)          Echo "Usage: `basename $0` [-v] [-t] [-f] -i staging|production" ; exit 65 ;;
+esac
+SOLR_URL=${HATHI_SOLR_URL:-$default_solr}
+MAX_DELETE_PCT=${HATHI_MAX_DELETE_PCT:-5}
+
+if [[ `find $DUMPDIR -name "hathi_*.mrc" 2> /dev/null | wc -l | awk '{print $1}'` == "0" ]] ; then
+    Echo "Error: no record cache in $DUMPDIR; run startfromscratch first"
+    exit 1
+fi
+
+mkdir -p $TMPDIR
+today=`date "+%Y%m%d"`
+dump_ids=$TMPDIR/cache_ids.txt
+solr_ids=$TMPDIR/solr_ids_$index.txt
+delete_ids=$TMPDIR/hathi_withdrawn_${index}_$today.ids
+
+Verbose "Listing the record ids in the local record cache"
+cat $DUMPDIR/hathi_*.mrc | $SCRIPTDIR/getrecord -id | sort -u > $dump_ids
+if [[ $? != 0 || ! -s $dump_ids ]] ; then
+    Echo "Error: unable to list the record ids in $DUMPDIR"
+    exit 1
+fi
+
+Verbose "Listing the HathiTrust record ids in $SOLR_URL"
+rm -f $solr_ids
+cursor='*'
+while true
+do
+    page=`curl -s -f -m 300 "$SOLR_URL/select" --data-urlencode "q=data_source_f:hathitrust" \
+              --data-urlencode "fl=id" --data-urlencode "sort=id asc" --data-urlencode "rows=50000" \
+              --data-urlencode "wt=json" --data-urlencode "cursorMark=$cursor"`
+    if [[ $? != 0 ]] ; then
+        Echo "Error: query to $SOLR_URL failed"
+        exit 1
+    fi
+    echo "$page" | grep -o '"id":"[^"]*"' | sed -e 's/"id":"\(.*\)"/\1/' >> $solr_ids
+    next=`echo "$page" | grep -o '"nextCursorMark":"[^"]*"' | sed -e 's/"nextCursorMark":"\(.*\)"/\1/'`
+    if [[ "$next" == "" || "$next" == "$cursor" ]] ; then
+        break
+    fi
+    cursor=$next
+done
+sort -u -o $solr_ids $solr_ids
+
+numsolr=`wc -l < $solr_ids | awk '{print $1}'`
+numcache=`wc -l < $dump_ids | awk '{print $1}'`
+if [[ "$numsolr" == "0" ]] ; then
+    Echo "Error: found no HathiTrust records in $SOLR_URL"
+    exit 1
+fi
+
+comm -23 $solr_ids $dump_ids > $delete_ids
+numdelete=`wc -l < $delete_ids | awk '{print $1}'`
+Echo "$index index: $numsolr HathiTrust records; local cache: $numcache; in the index but not the cache: $numdelete"
+Echo "The ids to delete are in $delete_ids"
+
+if [[ "$numdelete" == "0" ]] ; then
+    Echo "Nothing to delete"
+    exit 0
+fi
+
+# guard against deleting most of the index because the cache is incomplete
+if (( numdelete * 100 > numsolr * MAX_DELETE_PCT )) && [[ "$force" != "-f" ]] ; then
+    Echo "Error: that is more than $MAX_DELETE_PCT% of the index's HathiTrust records; check that the cache is complete,"
+    Echo "       then rerun with -f to upload the list anyway"
+    exit 2
+fi
+
+del_bucket=`egrep "^$index\|" $SCRIPTDIR/cores_to_process | cut -d '|' -f3 | sed -e "s/YYYY/\`date +%Y\`/"`
+if [[ "$del_bucket" == "" ]] ; then
+    Echo "Error: no delete bucket for $index in cores_to_process"
+    exit 1
+fi
+
+if [[ "$test" != "-t" ]] ; then
+    Verbose "Uploading `basename $delete_ids` to $del_bucket"
+    aws s3 cp $delete_ids $del_bucket`basename $delete_ids` 2>&1 | vlog "      "
+    if [[ $? != 0 ]] ; then
+        Echo "Error: upload to $del_bucket failed"
+        exit 1
+    fi
+    Echo "Uploaded $numdelete ids to delete to $del_bucket"
+else
+    Echo "Test mode, not uploaded. To upload: aws s3 cp $delete_ids $del_bucket`basename $delete_ids`"
+fi
