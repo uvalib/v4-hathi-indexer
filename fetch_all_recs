@@ -34,10 +34,11 @@
 ##
 ## Each chunk is checked after it is fetched.  The fetcher silently drops records when a request fails
 ## (for example when HathiTrust throttles requests), so any record numbers missing from a chunk are fetched
-## again on their own.  If any of them come back, records were lost to an error rather than being genuinely
-## unavailable, and the whole chunk is fetched again (up to 3 tries) so it stays in sorted order.
-## Record numbers that are still missing are listed in missing_ids.txt in the output directory. The script
-## also stops with an error if a chunk comes out unsorted.
+## again on their own, and any that come back are merged into the chunk in record number order (marcupdate).
+## Only the record numbers still missing are fetched again, up to HATHI_MAX_TRIES (default 5) times, waiting
+## longer each time.  A record number that returns nothing when fetched on its own is treated as unavailable
+## and listed in missing_ids.txt in the output directory.  The script stops with an error if records keep
+## being lost after all the tries, or if a chunk comes out unsorted.
 ##
 ## Internally the  fetch_all_recs  script uses the SolrMarc script  hathifetch  which invokes the HathiPlunderer
 ## class.  That class will make http GET requests for the bibrecords 20 at a time. The response is a JSON encoded
@@ -56,7 +57,7 @@ corename=hathi
 set -o pipefail
 
 E_BADARGS=65
-MAX_TRIES=3
+MAX_TRIES=${HATHI_MAX_TRIES:-5}
 
 verbose=
 while getopts :v opt
@@ -140,18 +141,18 @@ do
    missing=$workdir/missing.txt
    sed -n "$((start + 1)),$((start + chunksize))p" $hathidatafile > $requested
 
+   Verbose "fetching chunk: $flab at offset: $start writing to $chunkfile"
+   $SCRIPTDIR/hathifetch -s $start -n $chunksize $hathidatafile > $workdir/raw.mrc
+   returnval=$?
+   if [ "$returnval" != "0" ]
+   then
+        Echo "Error: hathifetch command returned result = $returnval for chunk $flab"
+        exit $returnval
+   fi
+
    try=1
    while true
    do
-       Verbose "fetching chunk: $flab at offset: $start (try $try) writing to $chunkfile"
-       $SCRIPTDIR/hathifetch -s $start -n $chunksize $hathidatafile > $workdir/raw.mrc
-       returnval=$?
-       if [ "$returnval" != "0" ]
-       then
-            Echo "Error: hathifetch command returned result = $returnval for chunk $flab"
-            exit $returnval
-       fi
-
        cat $workdir/raw.mrc | $SCRIPTDIR/getrecord -id | sort -u > $got
        comm -23 $requested $got > $missing
        nmissing=`wc -l < $missing | awk '{print $1}'`
@@ -160,17 +161,29 @@ do
        fi
 
        # Are the missing records really unavailable, or were they lost to a failed request?
+       # Fetch just those again; anything that comes back is merged into the chunk in order.
        cat $missing | $SCRIPTDIR/hathifetch > $workdir/probe.mrc
        nrecovered=`cat $workdir/probe.mrc | $SCRIPTDIR/getrecord -id | wc -l | awk '{print $1}'`
        if [[ "$nrecovered" == "0" ]] ; then
            Verbose "chunk $flab: $nmissing record numbers returned no record, they appear to be unavailable"
            break
        fi
-       if (( try >= MAX_TRIES )) ; then
-           Echo "Error: chunk $flab is still missing records that can be fetched on their own after $MAX_TRIES tries ($nrecovered of $nmissing); HathiTrust may be throttling requests"
+       Verbose "chunk $flab: recovered $nrecovered of $nmissing missing records (try $try), merging them into the chunk"
+       : > $workdir/empty.del
+       $SCRIPTDIR/marcupdate -mrc $workdir/probe.mrc -del $workdir/empty.del $workdir/raw.mrc > $workdir/merged.mrc
+       returnval=$?
+       if [[ "$returnval" != "0" || ! -s $workdir/merged.mrc ]] ; then
+           Echo "Error: merging recovered records into chunk $flab failed (marcupdate status $returnval)"
            exit 2
        fi
-       Echo "Warning: chunk $flab lost $nrecovered records to failed requests, fetching the chunk again"
+       mv $workdir/merged.mrc $workdir/raw.mrc
+       if [[ "$nrecovered" == "$nmissing" ]] ; then
+           continue
+       fi
+       if (( try >= MAX_TRIES )) ; then
+           Echo "Error: chunk $flab is still losing records to failed requests after $MAX_TRIES tries; HathiTrust may be throttling requests"
+           exit 2
+       fi
        let try+=1
        sleep $((try * ${HATHI_RETRY_WAIT:-30}))
    done
