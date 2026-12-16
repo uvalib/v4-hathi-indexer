@@ -29,7 +29,14 @@ When it finishes, do each environment in turn, staging first:
     delete_withdrawn_records -v -i staging    # delete index records that are no longer in the cache (-t to only list them)
     upload_all_records -v -i staging          # send the whole cache to the ingest bucket
 
-Then run the same two commands with `-i production`, preferably overnight. Uploading the whole cache is a load comparable to the monthly Sirsi rebuild.
+Then run the same two commands with `-i production`.
+
+**Load production in batches.** Sending all 73 chunks at once took about 1½ hours to index on staging (December 2026). During that time the Solr leader stopped committing for about 35 minutes while merges caught up, then committed about 1.4M documents at once. On production, the replicas would then download all of that while serving searches. Instead, send 15–20 chunks a night with `-c`:
+
+    upload_all_records -v -i production -c 000-019    # night 1
+    upload_all_records -v -i production -c 020-039    # night 2, and so on
+
+`-c` takes a range, a list or both (`-c 038,055`, `-c 0-9,38`), and `-t` lists what would be sent. Each upload is checked and retried once. Any chunks that still fail are listed at the end, with the `-c` option to resend them, and the script exits with status 2. `-i` is required.
 
 `delete_withdrawn_records` refuses to upload more deletes than `$HATHI_MAX_DELETE_PCT` percent (default 5) of the index's HathiTrust records, unless given `-f`.
 
