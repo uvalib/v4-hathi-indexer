@@ -233,4 +233,4 @@ Echo "Done building the HathiTrust record cache in $DUMPDIR. Nothing has been up
 Echo "Next steps, one environment at a time (staging first):"
 Echo "   $SCRIPTDIR/delete_withdrawn_records $verbose -i staging       # remove records no longer in HathiTrust"
 Echo "   $SCRIPTDIR/upload_all_records $verbose -i staging             # send the whole cache to the ingest bucket"
-Echo "then the same two with -i production, preferably overnight."
+Echo "then the same two with -i production, sending the upload in nightly batches (-c 000-019, -c 020-039, ...)."
